@@ -120,12 +120,12 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title="RuokaTutka",version="1.2.0",lifespan=lifespan)
+app = FastAPI(title="RuokaTutka",version="1.2.1",lifespan=lifespan)
 
 
 @app.get("/")
 def index():
-    return FileResponse(Path(__file__).parent/"templates"/"index.html")
+    return FileResponse(Path(__file__).parent/"templates"/"index.html",headers={"Cache-Control":"no-cache"})
 
 
 @app.get("/health")
@@ -636,7 +636,7 @@ def az_offer(raw,match,payload):
 class AZSearch(BaseModel):
     week:str
     item_id:int
-    query:str=Field(min_length=2,max_length=150)
+    query:str=Field(min_length=2,max_length=80)
 
 
 class AZSelect(BaseModel):
@@ -655,7 +655,10 @@ def az_status():
 def az_stores(response:Response,x_price_access:str=Header(default=""),x_price_session:str=Header(default="")):
     az_require(x_price_access,x_price_session)
     response.headers["Cache-Control"]="no-store"
-    return az_request("stores",{"country":"FI"})
+    data=az_request("stores",{"country":"FI"})
+    return {"plan":data.get("plan"),"retailers":[{"id":r.get("id"),"name":r.get("name"),
+               "includedInPlan":r.get("includedInPlan"),"readiness":(r.get("coverage") or {}).get("readiness")}
+               for r in data.get("retailers",[]) if isinstance(r,dict)]}
 
 
 @app.post("/api/azlabs/search")
