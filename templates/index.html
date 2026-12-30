@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="fi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#164d38">
+<title>RuokaTutka</title>
+<script src="https://cdn.tailwindcss.com" async></script>
+<style>
+[hidden]{display:none!important}*{box-sizing:border-box}body{margin:0;background:#f4f5ef;color:#202b23;font:16px system-ui,sans-serif}
+header{background:#164d38;color:white;padding:25px 20px}header>div,main,nav>div{max-width:680px;margin:auto}
+h1,h2,h3,p{margin:0}h1{font-size:28px;font-weight:800}h2{font-size:23px;font-weight:750;margin:16px 0 12px}h3{font-size:17px;font-weight:700;margin-bottom:8px}
+header p{color:#d2edda;font-size:14px;margin-top:6px}main{padding:16px 16px 112px}
+.card{background:#fff;border:1px solid #dfe5dc;border-radius:16px;padding:16px;margin-bottom:12px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+button,input,select{font:inherit;min-height:44px;border-radius:10px}
+input,select{width:100%;border:1px solid #bfc9bf;background:white;padding:10px;color:#202b23}
+button{border:0;background:#e4eee6;color:#184d38;padding:10px 14px;font-weight:700;cursor:pointer}
+button.primary{background:#176b46;color:white}button.danger{background:#fce8e5;color:#a52b23}button:disabled,select:disabled{opacity:.55;cursor:wait}
+.full{width:100%;margin-top:8px}.muted{color:#627367;font-size:13px}.big{font-size:26px;font-weight:800;color:#176b46}
+label{display:block;font-weight:600;margin:8px 0 4px}small{display:block;color:#627367}
+.line{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid #e8ede7}.line:last-child{border:0}
+.line input[type=checkbox]{width:24px;height:24px;min-height:0;accent-color:#176b46;flex-shrink:0}.line span{flex:1}.done{text-decoration:line-through;color:#819185}
+nav{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid #dfe5dc;padding:6px 6px max(6px,env(safe-area-inset-bottom));z-index:5}
+nav>div{display:grid;grid-template-columns:repeat(4,1fr)}nav button{background:transparent;font-size:12px;padding:8px 2px;color:#63776a}nav button.active{background:#e5f1e7;color:#176b46}nav button b{display:block;font-size:21px}
+summary{cursor:pointer;font-weight:700}.warning{background:#fff4d8;color:#78531b;border:1px solid #ead3a1}
+#status{padding:10px;color:#176b46}#status.error{color:#a52b23}#week strong{font-size:17px} .day{display:grid;grid-template-columns:86px minmax(0,1fr);align-items:center;gap:10px}
+.day label{margin:0}.progress{height:8px;border-radius:8px;background:#e3e9e1;overflow:hidden}.progress i{display:block;height:100%;background:#359367}
+fieldset{border:1px solid #dfe5dc;border-radius:12px;padding:12px;margin:12px 0}legend{font-weight:600}
+@media(max-width:360px){.day{grid-template-columns:1fr}.big{font-size:21px}}
+</style>
+</head>
+<body>
+<header><div><h1>RuokaTutka</h1><p>Viikon ruoat ja ostokset yhdessä paikassa.</p></div></header>
+<main>
+<div id="week" class="card row"><button id="prev" aria-label="Edellinen viikko">‹</button><div style="text-align:center"><strong id="weekLabel"></strong><br><button id="today" style="min-height:30px;font-size:12px;padding:4px 10px">Kuluva viikko</button></div><button id="next" aria-label="Seuraava viikko">›</button></div>
+<div id="status" role="status" aria-live="polite"></div>
+<section id="content"></section>
+</main>
+<nav aria-label="Päävalikko"><div>
+<button data-tab="plan"><b>▦</b>Ruokalista</button>
+<button data-tab="shopping"><b>☑</b>Ostoslista</button>
+<button data-tab="offers"><b>€</b>Tarjoukset</button>
+<button data-tab="recipes"><b>▤</b>Reseptit</button>
+</div></nav>
+<script>
+"use strict";
+const $=s=>document.querySelector(s), units=["g","kg","ml","l","dl","kpl"],
+departments=["Hevi","Liha/Kana","Maito","Kuiva-aineet","Kala","Muut"],
+stores=["S-ryhmä","K-ryhmä","Lidl"], days=["Maanantai","Tiistai","Keskiviikko","Torstai","Perjantai","Lauantai","Sunnuntai"];
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const euro=v=>Number(v).toLocaleString("fi-FI",{style:"currency",currency:"EUR"});
+const amount=(a,u)=>{a=Number(a);if(a>=1000&&u==="g"){a/=1000;u="kg"}else if(a>=1000&&u==="ml"){a/=1000;u="l"}return a.toLocaleString("fi-FI",{maximumFractionDigits:3})+" "+u};
+const opts=(values,selected)=>values.map(v=>`<option ${v===selected?"selected":""}>${esc(v)}</option>`).join("");
+let tab="plan",selectedDate=new Date(),recipes=[],meals=[],shopping=[],offers=[],comparison=null,busy=false,editing=null,search="";
+function weekKey(){const d=new Date(Date.UTC(selectedDate.getFullYear(),selectedDate.getMonth(),selectedDate.getDate()));d.setUTCDate(d.getUTCDate()+4-(d.getUTCDay()||7));return d.getUTCFullYear()+"-W"+String(Math.ceil(((d-new Date(Date.UTC(d.getUTCFullYear(),0,1)))/86400000+1)/7)).padStart(2,"0")}
+async function api(path,method="GET",body){const r=await fetch(path,{method,headers:{"Content-Type":"application/json"},...(body!==undefined?{body:JSON.stringify(body)}:{})});const data=await r.json();if(!r.ok)throw Error(typeof data.detail==="string"?data.detail:"Tarkista syöttämäsi tiedot.");return data}
+function status(s="",error=false){$("#status").textContent=s;$("#status").className=error?"error":""}
+async function load(){const w=weekKey();[recipes,meals,shopping,offers,comparison]=await Promise.all([api("/api/recipes"),api("/api/meal-plan/"+w),api("/api/shopping-list/"+w),api("/api/offers"),api("/api/compare/"+w)])}
+async function run(fn,message=""){if(busy)return;busy=true;status("Ladataan…");document.querySelectorAll("button,select,input").forEach(e=>e.disabled=true);try{await fn();render();status(message)}catch(e){status(e.message||"Yhteys epäonnistui.",true)}finally{busy=false;document.querySelectorAll("button,select,input").forEach(e=>e.disabled=false)}}
+function render(){
+  $("#week").hidden=tab==="recipes";
+  $("#weekLabel").textContent="Viikko "+weekKey().split("-W")[1]+" / "+weekKey().slice(0,4);
+  document.querySelectorAll("[data-tab]").forEach(b=>{b.classList.toggle("active",b.dataset.tab===tab);b.setAttribute("aria-current",b.dataset.tab===tab?"page":"false")});
+  $("#content").innerHTML=({plan:planView,shopping:shoppingView,offers:offersView,recipes:recipesView}[tab])();
+}
+function planView(){return `<div class="row"><h2>Viikon ruokalista</h2><small>${meals.length}/7 päivää</small></div><div class="card"><div class="progress"><i style="width:${meals.length/7*100}%"></i></div></div>
+${days.map((d,i)=>`<div class="card day"><label for="day-${i}">${d}</label><select id="day-${i}" data-day="${i}"><option value="">Valitse päivällinen</option>${recipes.map(r=>`<option value="${r.id}" ${meals.find(m=>m.day===i)?.recipe_id===r.id?"selected":""}>${esc(r.name)}</option>`).join("")}</select></div>`).join("")}
+<button class="primary full" id="generate">Luo viikon ostoslista</button><button class="full" id="newRecipe">+ Lisää resepti</button>`}
+function shoppingView(){const count=shopping.filter(i=>i.checked).length;return `<h2>Ostoslista</h2><div class="card"><div class="row"><strong>Ostettu</strong><span>${count}/${shopping.length}</span></div><div class="progress" style="margin-top:10px"><i style="width:${shopping.length?count/shopping.length*100:0}%"></i></div></div>
+${shopping.length?departments.map(d=>{const items=shopping.filter(i=>i.department===d);return items.length?`<div class="card"><h3>${d}</h3>${items.map(i=>`<label class="line"><input type="checkbox" data-item="${i.id}" ${i.checked?"checked":""}><span class="${i.checked?"done":""}">${esc(i.product)}</span><strong>${amount(i.amount,i.unit)}</strong></label>`).join("")}</div>`:""}).join(""):'<div class="card">Valitse ensin päivälliset ruokalistalta.</div>'}
+<button class="primary full" id="compare">Vertaile hintoja</button><button class="full" id="copy">Kopioi ostoslista</button><button class="full" id="generate">Päivitä ostoslista</button>`}
+function offersView(){const c=comparison;return `<h2>Hintavertailu</h2><div class="card warning">Esimerkkihinnat ovat kuvitteellisia. Voit syöttää omat hinnat; ei reaaliaikaista kauppadataa. Matkakuluja ei huomioida.</div>
+${c?.item_count?`<div class="columns"><div class="card"><small>Halvin yksi kauppa</small><p class="big">${c.best_store?euro(c.best_store.total):"–"}</p><p>${c.best_store?c.best_store.store:"Hintoja puuttuu"}</p></div><div class="card"><small>Jaettu ostos</small><p class="big">${euro(c.split_total)}</p><p class="muted">${c.unmatched.length?"Osittainen hinta":"Kaikki tuotteet"}</p></div></div>
+${c.savings!==null?`<div class="card"><small>Mahdollinen säästö</small><p class="big">${euro(c.savings)}</p></div>`:""}
+<div class="card"><h3>Kauppojen vertailu</h3>${c.stores.map(s=>`<div class="line"><span>${s.store}${s.complete?"":`<small>Osittainen: puuttuu ${esc(s.missing.join(", "))}</small>`}</span><strong>${euro(s.total)}</strong></div>`).join("")}</div>
+${Object.entries(c.split).map(([s,items])=>`<div class="card"><h3>${s} · ${euro(items.reduce((a,i)=>a+i.total,0))}</h3>${items.map(i=>`<div class="line"><span>${esc(i.product)}<small>${i.packages} × ${amount(i.amount,i.unit)} · ${euro(i.unit_price)}/${i.price_unit} · ${i.source==="demo"?"esimerkki":"oma hinta"}</small></span><strong>${euro(i.total)}</strong></div>`).join("")}</div>`).join("")}
+${c.unmatched.length?`<div class="card warning">Hinta puuttuu: ${esc(c.unmatched.join(", "))}</div>`:""}
+<details class="card"><summary>Tuotekohtainen vertailu</summary>${c.details.map(i=>`<h3 style="margin-top:12px">${esc(i.product)}</h3>${i.options.map(o=>`<div class="line"><span>${o.store}</span><strong>${euro(o.unit_price)}/${o.price_unit} · ${euro(o.total)}</strong></div>`).join("")}`).join("")}</details>`:'<div class="card">Luo ensin viikon ostoslista.</div>'}
+<details class="card" id="offerDetails"><summary>Lisää tai päivitä hinta</summary><form id="offerForm">
+<label>Kauppa<select name="store">${opts(stores,stores[0])}</select></label><label>Tuote<input name="product" required maxlength="100" list="products"></label><datalist id="products">${[...new Set(offers.map(o=>o.product).concat(shopping.map(i=>i.product)))].map(p=>`<option value="${esc(p)}"></option>`).join("")}</datalist>
+<div class="columns"><label>Pakkauskoko<input name="amount" type="number" min=".001" step=".001" required></label><label>Yksikkö<select name="unit">${opts(units,"g")}</select></label></div>
+<label>Hinta (€)<input name="price" type="number" min=".01" step=".01" required></label><button class="primary full">Tallenna hinta</button></form></details>
+<details class="card"><summary>Kaikki hintatiedot (${offers.length})</summary>${offers.map(o=>`<div class="line"><span>${esc(o.product)}<small>${o.store} · ${amount(o.amount,o.unit)} · ${euro(o.unit_price)}/${o.price_unit} · ${o.source==="demo"?"esimerkki":"oma hinta"}</small></span><strong>${euro(o.price)}</strong></div>`).join("")}</details>`}
+function ingredient(i={product:"",amount:100,unit:"g",department:"Hevi"}){return `<fieldset class="ingredient"><legend>Ainesosa</legend><label>Nimi<input name="product" required maxlength="100" value="${esc(i.product)}"></label><div class="columns"><label>Määrä<input name="amount" type="number" min=".001" step=".001" required value="${esc(i.amount)}"></label><label>Yksikkö<select name="unit">${opts(units,i.unit)}</select></label></div><label>Osasto<select name="department">${opts(departments,i.department)}</select></label><button type="button" class="danger full" data-remove>Poista ainesosa</button></fieldset>`}
+function recipeForm(){const r={name:"",category:"Kotiruoka",ingredients:[],...editing};return `<form class="card" id="recipeForm"><h3>${r.id?"Muokkaa reseptiä":"Uusi resepti"}</h3><label>Reseptin nimi<input name="name" required maxlength="100" value="${esc(r.name)}"></label><label>Kategoria<input name="category" required maxlength="50" value="${esc(r.category)}"></label><div id="ingredients">${r.ingredients.length?r.ingredients.map(ingredient).join(""):ingredient()}</div><button type="button" class="full" id="addIngredient">+ Lisää ainesosa</button><button class="primary full">Tallenna resepti</button><button type="button" class="full" id="cancelRecipe">Peruuta</button></form>`}
+function recipeCards(){return recipes.filter(r=>(r.name+" "+r.category).toLocaleLowerCase("fi").includes(search.toLocaleLowerCase("fi"))).map(r=>`<details class="card"><summary>${esc(r.name)}<small>${esc(r.category)} · ${r.ingredients.length} ainesosaa</small></summary>${r.ingredients.map(i=>`<div class="line"><span>${esc(i.product)}</span><strong>${amount(i.amount,i.unit)}</strong></div>`).join("")}<button class="full" data-edit="${r.id}">Muokkaa</button><button class="danger full" data-delete="${r.id}">Poista</button></details>`).join("")||'<p class="muted">Ei reseptejä.</p>'}
+function recipesView(){return `<div class="row"><h2>Reseptit</h2><button class="primary" id="newRecipe">+ Uusi</button></div>${editing!==null?recipeForm():""}<label for="search">Hae reseptejä tai kategorioita</label><input id="search" type="search" value="${esc(search)}" placeholder="Hae"><div id="recipeCards" style="margin-top:12px">${recipeCards()}</div>`}
+document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b||busy)return;
+if(b.dataset.tab){tab=b.dataset.tab;editing=null;render();window.scrollTo(0,0)}
+else if(["prev","next","today"].includes(b.id)){const old=selectedDate;run(async()=>{selectedDate=new Date(old);if(b.id==="today")selectedDate=new Date();else selectedDate.setDate(selectedDate.getDate()+(b.id==="prev"?-7:7));try{await load()}catch(e){selectedDate=old;throw e}})}
+else if(b.id==="generate")run(async()=>{await api("/api/shopping-list/"+weekKey()+"/generate","POST");await load();tab="shopping";window.scrollTo(0,0)},"Ostoslista päivitetty.")
+else if(b.id==="compare"){tab="offers";render();window.scrollTo(0,0)}
+else if(b.id==="copy"){const text=departments.map(d=>{const items=shopping.filter(i=>i.department===d&&!i.checked);return items.length?d+"\n"+items.map(i=>i.product+" "+amount(i.amount,i.unit)).join("\n"):""}).filter(Boolean).join("\n\n");navigator.clipboard.writeText(text).then(()=>status("Ostoslista kopioitu.")).catch(()=>status("Kopiointi ei onnistunut.",true))}
+else if(b.id==="newRecipe"){tab="recipes";editing={};render();window.scrollTo(0,0)}
+else if(b.id==="cancelRecipe"){editing=null;render()}
+else if(b.id==="addIngredient")$("#ingredients").insertAdjacentHTML("beforeend",ingredient())
+else if(b.hasAttribute("data-remove")){if(document.querySelectorAll(".ingredient").length>1)b.closest("fieldset").remove()}
+else if(b.dataset.edit){editing=recipes.find(r=>r.id===Number(b.dataset.edit));render();window.scrollTo(0,0)}
+else if(b.dataset.delete&&confirm("Poistetaanko resepti myös ruokalistoilta?"))run(async()=>{await api("/api/recipes/"+b.dataset.delete,"DELETE");editing=null;await load()},"Resepti poistettu.")
+});
+document.addEventListener("change",e=>{const el=e.target;if(busy)return;if(el.hasAttribute("data-day")){run(async()=>{await api("/api/meal-plan","PUT",{week:weekKey(),day:Number(el.dataset.day),recipe_id:el.value?Number(el.value):null});await load()},"Ruokalista tallennettu.")}
+else if(el.hasAttribute("data-item")){run(async()=>{try{await api("/api/shopping-list/item/"+el.dataset.item,"PATCH",{checked:el.checked});shopping.find(i=>i.id===Number(el.dataset.item)).checked=el.checked}catch(e){el.checked=!el.checked;throw e}})}});
+document.addEventListener("input",e=>{if(e.target.id==="search"){search=e.target.value;$("#recipeCards").innerHTML=recipeCards()}});
+document.addEventListener("submit",e=>{e.preventDefault();const f=e.target;if(busy)return;if(f.id==="recipeForm"){const data={name:f.elements.name.value,category:f.elements.category.value,ingredients:[...f.querySelectorAll(".ingredient")].map(s=>Object.fromEntries(["product","amount","unit","department"].map(n=>[n,s.querySelector('[name="'+n+'"]').value])))};run(async()=>{await api(editing?.id?"/api/recipes/"+editing.id:"/api/recipes",editing?.id?"PUT":"POST",data);editing=null;await load()},"Resepti tallennettu.")}
+else if(f.id==="offerForm"){const data=Object.fromEntries(new FormData(f));run(async()=>{await api("/api/offers","PUT",data);await load()},"Hinta tallennettu.")}});
+run(load);
+</script>
+</body>
+</html>
