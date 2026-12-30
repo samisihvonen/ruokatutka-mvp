@@ -59,6 +59,19 @@ def init_db():
         );
         """)
         conn.execute("BEGIN IMMEDIATE")
+        # Forward-compatible migration; preserves existing recipes and prices.
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(offers)")}
+        if "observed_date" not in columns:
+            conn.execute("ALTER TABLE offers ADD COLUMN observed_date TEXT")
+        conn.execute("""CREATE TABLE IF NOT EXISTS open_prices (
+            id INTEGER PRIMARY KEY, store TEXT NOT NULL, product TEXT NOT NULL,
+            product_key TEXT NOT NULL, amount REAL NOT NULL, unit TEXT NOT NULL,
+            price_cents INTEGER NOT NULL, barcode TEXT NOT NULL,
+            location_id INTEGER NOT NULL, location TEXT NOT NULL,
+            observed_date TEXT NOT NULL, observation_id INTEGER NOT NULL,
+            matched_product TEXT NOT NULL,
+            UNIQUE(store,product_key,unit)
+        )""")
         if conn.execute("PRAGMA user_version").fetchone()[0]:
             return
         recipes = [
