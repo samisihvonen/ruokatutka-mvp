@@ -1,18 +1,21 @@
 import json
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
-from urllib.request import Request, urlopen
-from urllib.parse import urlencode
+from datetime import date, timedelta, datetime, timezone
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
+from urllib.parse import urlencode, urlparse
 from urllib.error import HTTPError, URLError
 from threading import Lock
 import re
+import os
+import hmac
+import secrets
 import time
 from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -117,7 +120,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title="RuokaTutka",version="1.1.0",lifespan=lifespan)
+app = FastAPI(title="RuokaTutka",version="1.2.0",lifespan=lifespan)
 
 
 @app.get("/")
@@ -247,7 +250,7 @@ def save_offer(offer:Offer):
 
 
 @app.get("/api/compare/{week}")
-def compare(week:str, demo:bool=False):
+def compare(week:str, response:Response, demo:bool=False, x_price_access:str=Header(default=""), x_price_session:str=Header(default="")):
     week=validate_week(week)
     with db() as conn:
         conn.execute("BEGIN")
@@ -260,6 +263,9 @@ def compare(week:str, demo:bool=False):
         # Never silently include example or expired observations in a real basket.
         prices=[r for r in prices+observations if r["source"]!="demo" and fresh(r.get("observed_date"))]
         prices.sort(key=lambda r:(r["observed_date"],r["source"]=="manual"))
+        if az_authorized(x_price_access,x_price_session):
+            response.headers["Cache-Control"]="no-store"
+            prices += az_selected(x_price_session)
     index={(r["store"],r["product_key"],r["unit"]):r for r in prices}
     totals={store:0 for store in STORES}
     missing={store:[] for store in STORES}
@@ -268,6 +274,7 @@ def compare(week:str, demo:bool=False):
     details=[]
     split_cents=0
     locations={store:set() for store in STORES}
+    unknown={store:False for store in STORES}
     for item in items:
         choices=[]
         for store in STORES:
@@ -278,6 +285,8 @@ def compare(week:str, demo:bool=False):
             packages=int((Decimal(str(item["amount"]))/Decimal(str(offer["amount"]))).to_integral_value(rounding=ROUND_CEILING))
             cents=packages*offer["price_cents"]
             totals[store]+=cents
+            if offer.get("stockState")=="unknown":
+                unknown[store]=True
             if offer.get("location_id"):
                 locations[store].add(offer["location_id"])
             choice={**offer_dict(offer),"product":item["product"],"packages":packages,"total":cents/100,"cents":cents}
@@ -289,11 +298,11 @@ def compare(week:str, demo:bool=False):
         else:
             unmatched.append(item["product"])
         details.append({"product":item["product"],"amount":item["amount"],"unit":item["unit"],"options":choices,"best":best})
-    stores=[{"store":s,"total":totals[s]/100,"complete":bool(items) and not missing[s],"missing":missing[s],"multiple_locations":len(locations[s])>1} for s in STORES]
-    best=min((s for s in STORES if items and not missing[s] and len(locations[s])<=1),key=lambda s:totals[s],default=None)
+    stores=[{"store":s,"total":totals[s]/100,"complete":bool(items) and not missing[s],"missing":missing[s],"multiple_locations":len(locations[s])>1,"unknown_stock":unknown[s]} for s in STORES]
+    best=min((s for s in STORES if items and not missing[s] and len(locations[s])<=1 and not unknown[s]),key=lambda s:totals[s],default=None)
     return {"stores":stores,"best_store":next((s for s in stores if s["store"]==best),None),
         "split_total":split_cents/100,"split":dict(split),"unmatched":unmatched,
-        "savings":(totals[best]-split_cents)/100 if best and not unmatched else None,
+        "savings":(totals[best]-split_cents)/100 if best and not unmatched and all(i.get("stockState")!="unknown" for group in split.values() for i in group) else None,
         "details":details,"item_count":len(items),"demo":demo,"max_age_days":MAX_PRICE_AGE}
 
 # Open Food Facts Open Prices: user-triggered, publicly available observations.
@@ -473,3 +482,258 @@ def export_prices():
         return {"source":"https://prices.openfoodfacts.org/","license":"ODbL",
                 "items":[dict(r) for r in conn.execute("""SELECT store,barcode,location_id,location,
                     observed_date,observation_id,matched_product,amount,unit,price_cents FROM open_prices""")]}
+
+# AZ Labs: shopper-initiated only, protected with separate app access code.
+# No line-item price archive: prices live in a short-lived, per-browser session.
+AZ_API="https://azlabs.ai/api/v1/grocery/"
+AZ_TTL=1800
+AZ_LOCK=Lock()
+AZ_SESSIONS={}
+AZ_ATTEMPTS=[]
+AZ_STORES={"fi_prisma":"S-ryhmä","fi_smarket":"S-ryhmä","fi_s_market":"S-ryhmä",
+           "fi_alepa":"S-ryhmä","fi_sale":"S-ryhmä","fi_kcitymarket":"K-ryhmä",
+           "fi_ksupermarket":"K-ryhmä","fi_kmarket":"K-ryhmä","fi_lidl":"Lidl"}
+
+
+def az_authorized(access,session):
+    expected=os.getenv("PRICE_ACCESS_CODE","")
+    return bool(expected and os.getenv("AZLABS_API_KEY") and isinstance(access,str)
+                and hmac.compare_digest(access.encode(),expected.encode())
+                and isinstance(session,str) and re.fullmatch(r"[a-f0-9]{32,64}",session))
+
+
+def az_require(access,session):
+    if not os.getenv("AZLABS_API_KEY") or not os.getenv("PRICE_ACCESS_CODE"):
+        raise HTTPException(503,"AZ Labs -hintalähdettä ei ole määritetty palvelimelle.")
+    if not az_authorized(access,session):
+        raise HTTPException(403,"Anna RuokaTutkan hintahaun käyttökoodi.")
+
+
+def az_session(session):
+    now=time.monotonic()
+    for key in list(AZ_SESSIONS):
+        if now-AZ_SESSIONS[key]["t"]>=AZ_TTL:
+            del AZ_SESSIONS[key]
+    if session not in AZ_SESSIONS:
+        if len(AZ_SESSIONS)>=20:
+            del AZ_SESSIONS[min(AZ_SESSIONS,key=lambda k:AZ_SESSIONS[k]["t"])]
+        AZ_SESSIONS[session]={"t":now,"results":{},"selected":{}}
+    state=AZ_SESSIONS[session]
+    for group in ("results","selected"):
+        for key in list(state[group]):
+            if now-state[group][key][0]>=AZ_TTL:
+                del state[group][key]
+    state["t"]=now
+    return state
+
+
+def az_selected(session):
+    with AZ_LOCK:
+        return [r for _,r in az_session(session)["selected"].values() if az_time_fresh(r["fetchedAt"])]
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        return None
+
+
+def az_request(endpoint,params):
+    # Fixed upstream, no redirects forwarding the Authorization header.
+    req=Request(AZ_API+endpoint+"?"+urlencode(params),headers={
+        "Authorization":"Bearer "+os.environ["AZLABS_API_KEY"],
+        "X-AZLabs-Client":"direct","Accept":"application/json"})
+    try:
+        with build_opener(NoRedirect()).open(req,timeout=25) as res:
+            data=json.loads(res.read(2_000_000))
+        if not isinstance(data,dict):
+            raise ValueError()
+        return data
+    except HTTPError as exc:
+        msg={401:"AZ Labs hylkäsi API-avaimen.",403:"AZ Labs -tilillä ei ole oikeutta tähän hakuun.",
+             429:"AZ Labsin hakukiintiö tai nopeusraja täyttyi. Odota ennen uutta hakua."}
+        raise HTTPException(exc.code if exc.code in (403,429) else 502,msg.get(exc.code,"AZ Labs ei juuri nyt vastaa."))
+    except (URLError,TimeoutError,ValueError,OSError):
+        raise HTTPException(502,"AZ Labs -hintalähteeseen ei saatu yhteyttä.")
+
+
+def az_pack(size):
+    # Accept only explicitly stated simple whole packages, never multipacks/approximate weights.
+    m=re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*(kg|g|ml|dl|l|kpl|pcs|pieces|st|stk)\s*",str(size or ""),re.I)
+    if not m:
+        return None
+    qty=Decimal(m[1].replace(",","."))
+    unit=m[2].lower()
+    unit="kpl" if unit in ("pcs","pieces","st","stk") else unit
+    if not 0<qty<=1000000 or (unit=="kpl" and qty!=int(qty)):
+        return None
+    return normalize(qty,unit)
+
+
+def az_time_fresh(value):
+    try:
+        stamp=datetime.fromisoformat(str(value).replace("Z","+00:00"))
+        if stamp.tzinfo is None:
+            return False
+        return 0<=(datetime.now(timezone.utc)-stamp).total_seconds()<=86400
+    except (ValueError,TypeError):
+        return False
+
+
+def az_link(value):
+    if not isinstance(value,str):
+        return ""
+    if value.startswith("/go/"):
+        value="https://azlabs.ai"+value
+    try:
+        u=urlparse(value)
+        return value if u.scheme=="https" and u.hostname and not u.username and not u.password else ""
+    except ValueError:
+        return ""
+
+
+def az_offer(raw,match,payload):
+    try:
+        slug=raw.get("store")
+        if slug not in AZ_STORES or slug in (payload.get("errors") or {}):
+            return None
+        name=raw.get("name") or match.get("name")
+        size=raw.get("size") or match.get("size")
+        pack=az_pack(size)
+        price=Decimal(str(raw.get("price")))
+        fetched=raw.get("fetchedAt") or payload.get("fetchedAt")
+        observed=raw.get("priceObservedAt") or raw.get("observedAt")
+        stock=raw.get("stockState") or "unknown"
+        if (not name or not pack or not price.is_finite() or not Decimal(".01")<=price<=100000
+                or price*100!=int(price*100) or not az_time_fresh(fetched)
+                or stock not in ("in_stock","unknown") or raw.get("cacheStatus")=="stale"
+                or raw.get("locationStatus")=="fallback_rejected"
+                or raw.get("sourceKind") not in ("catalogue","promotion")
+                or (observed and not fresh(str(observed)[:10]))
+                or raw.get("offerTerms")):
+            return None
+        location=raw.get("priceLocation") or (payload.get("pricedAt") or {}).get(slug)
+        if not location:
+            return None
+        amount,unit=pack
+        # Preserve provider metadata and source links; an unknown stock state is an estimate only.
+        row=dict(store=AZ_STORES[slug],retailer=str(raw.get("storeName") or slug),
+                 matched_product=str(name),size=str(size),amount=float(amount),unit=unit,
+                 price_cents=int(price*100),source="azlabs",observed_date=str(observed)[:10] if observed else None,
+                 location=str(location) if isinstance(location,str) else json.dumps(location,ensure_ascii=False),
+                 location_id="az:"+slug+":"+str(raw.get("branchId") or location),
+                 stockState=stock,fetchedAt=fetched,observedAt=raw.get("observedAt"),
+                 priceObservedAt=raw.get("priceObservedAt"),pricedAt=(payload.get("pricedAt") or {}).get(slug),
+                 priceLocation=raw.get("priceLocation"),branchId=raw.get("branchId"),
+                 sourceAttribution=raw.get("sourceAttribution") or payload.get("sourceAttribution"),
+                 sourceKind=raw.get("sourceKind"),priceChannel=raw.get("priceChannel"),
+                 cacheStatus=raw.get("cacheStatus"),locationStatus=raw.get("locationStatus") or (payload.get("locationStatus") or {}).get(slug),url=az_link(raw.get("url")),
+                 retailerUrl=az_link(raw.get("retailerUrl")))
+        return row
+    except (ValueError,TypeError,ArithmeticError,AttributeError):
+        return None
+
+
+class AZSearch(BaseModel):
+    week:str
+    item_id:int
+    query:str=Field(min_length=2,max_length=150)
+
+
+class AZSelect(BaseModel):
+    week:str
+    item_id:int
+    candidate:str=Field(pattern=r"^[a-f0-9]{32}$")
+
+
+@app.get("/api/azlabs/status")
+def az_status():
+    return {"configured":bool(os.getenv("AZLABS_API_KEY") and os.getenv("PRICE_ACCESS_CODE")),
+            "daily_limit":50,"monthly_limit":250,"session_minutes":AZ_TTL//60}
+
+
+@app.get("/api/azlabs/stores")
+def az_stores(response:Response,x_price_access:str=Header(default=""),x_price_session:str=Header(default="")):
+    az_require(x_price_access,x_price_session)
+    response.headers["Cache-Control"]="no-store"
+    return az_request("stores",{"country":"FI"})
+
+
+@app.post("/api/azlabs/search")
+def az_search(search:AZSearch,response:Response,x_price_access:str=Header(default=""),x_price_session:str=Header(default="")):
+    az_require(x_price_access,x_price_session)
+    response.headers["Cache-Control"]="no-store"
+    week=validate_week(search.week)
+    with db() as conn:
+        item=conn.execute("SELECT * FROM shopping_list WHERE week=? AND id=?",(week,search.item_id)).fetchone()
+    if not item:
+        raise HTTPException(404,"Ostoslistan tuotetta ei löydy.")
+    q=" ".join(search.query.split())
+    if len(q)<2:
+        raise HTTPException(422,"Anna tuotteen nimi.")
+    with AZ_LOCK:
+        now=time.time()
+        AZ_ATTEMPTS[:]=[t for t in AZ_ATTEMPTS if now-t<31*86400]
+        if len(AZ_ATTEMPTS)>=250 or sum(t>=now-86400 for t in AZ_ATTEMPTS)>=50:
+            raise HTTPException(429,"RuokaTutkan maksuton hakuraja on täynnä.")
+        if AZ_ATTEMPTS and now-AZ_ATTEMPTS[-1]<2:
+            raise HTTPException(429,"Odota hetki ennen seuraavaa hakua.")
+        AZ_ATTEMPTS.append(now)
+    payload=az_request("compare",{"q":q,"country":"FI","recovery":"false"})
+    if payload.get("currency")!="EUR" or str(payload.get("country","FI")).upper()!="FI":
+        raise HTTPException(502,"AZ Labs ei palauttanut Suomen eurohintoja.")
+    raw_rows=[]
+    for match in payload.get("matches") or []:
+        if isinstance(match,dict):
+            raw_rows.extend((raw,match) for raw in match.get("offers",[]) if isinstance(raw,dict))
+    for group in (payload.get("unmatched") or {}).values():
+        raw_rows.extend((raw,{}) for raw in group if isinstance(raw,dict))
+    rows=[]
+    seen=set()
+    with AZ_LOCK:
+        state=az_session(x_price_session)
+        state["results"]={}
+        for raw,match in raw_rows:
+            r=az_offer(raw,match,payload)
+            if not r or r["unit"]!=item["unit"]:
+                continue
+            key=(r["retailer"],r["matched_product"],r["amount"],r["price_cents"],r["location"])
+            if key in seen:
+                continue
+            seen.add(key)
+            cid=secrets.token_hex(16)
+            r.update(product=item["product"],product_key=item["product_key"],candidate=cid)
+            state["results"][cid]=(time.monotonic(),(week,item["id"],r))
+            rows.append(offer_dict(r))
+            if len(rows)>=40:
+                break
+    return {"items":rows,"stores":payload.get("stores",[]),"failed_stores":list((payload.get("errors") or {}).keys()),
+            "session_minutes":AZ_TTL//60}
+
+
+@app.put("/api/azlabs/select")
+def az_select(selection:AZSelect,response:Response,x_price_access:str=Header(default=""),x_price_session:str=Header(default="")):
+    az_require(x_price_access,x_price_session)
+    response.headers["Cache-Control"]="no-store"
+    week=validate_week(selection.week)
+    with db() as conn:
+        item=conn.execute("SELECT * FROM shopping_list WHERE week=? AND id=?",(week,selection.item_id)).fetchone()
+    with AZ_LOCK:
+        state=az_session(x_price_session)
+        found=state["results"].get(selection.candidate)
+        if not item or not found or found[1][:2]!=(week,selection.item_id):
+            raise HTTPException(404,"Tee hintahaku uudelleen.")
+        stamp,(_,_,r)=found
+        if r["product_key"]!=item["product_key"] or r["unit"]!=item["unit"] or not az_time_fresh(r["fetchedAt"]):
+            raise HTTPException(422,"Tuotteen tiedot muuttuivat tai hinta vanheni.")
+        if len(state["selected"])>=200:
+            state["selected"].pop(next(iter(state["selected"])))
+        state["selected"][(r["store"],r["product_key"],r["unit"])]=(stamp,dict(r))
+    return {"ok":True}
+
+
+@app.delete("/api/azlabs/session")
+def az_clear(x_price_access:str=Header(default=""),x_price_session:str=Header(default="")):
+    az_require(x_price_access,x_price_session)
+    with AZ_LOCK:
+        AZ_SESSIONS.pop(x_price_session,None)
+    return {"ok":True}
