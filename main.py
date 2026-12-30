@@ -120,7 +120,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title="RuokaTutka",version="1.2.1",lifespan=lifespan)
+app = FastAPI(title="RuokaTutka",version="1.3.0",lifespan=lifespan)
 
 
 @app.get("/")
@@ -266,44 +266,87 @@ def compare(week:str, response:Response, demo:bool=False, x_price_access:str=Hea
         if az_authorized(x_price_access,x_price_session):
             response.headers["Cache-Control"]="no-store"
             prices += az_selected(x_price_session)
-    index={(r["store"],r["product_key"],r["unit"]):r for r in prices}
+    # Chain estimates and individual locations are distinct. Never mix two
+    # branches into a purported one-store basket.
+    return basket_comparison(items, prices, demo)
+
+
+def basket_comparison(items, prices, demo=False):
+    index=defaultdict(list)
+    for r in prices:
+        index[(r["product_key"],r["unit"])].append(r)
     totals={store:0 for store in STORES}
     missing={store:[] for store in STORES}
+    locations={store:set() for store in STORES}
+    unknown={store:False for store in STORES}
     split=defaultdict(list)
+    branches={}
     unmatched=[]
     details=[]
     split_cents=0
-    locations={store:set() for store in STORES}
-    unknown={store:False for store in STORES}
+    confirmed_count=0
+    def choice_for(item,offer):
+        packages=int((Decimal(str(item["amount"]))/Decimal(str(offer["amount"]))).to_integral_value(rounding=ROUND_CEILING))
+        cents=packages*offer["price_cents"]
+        return {**offer_dict(offer),"stockState":offer.get("stockState") or ("in_stock" if demo else "unknown"),"product":item["product"],"packages":packages,"total":cents/100,"cents":cents}
+    def rank(c):
+        return c["cents"],c.get("stockState")=="unknown",STORES.index(c["store"])
+    def place(c):
+        if c.get("location_id") is not None:
+            return c["source"]+":"+str(c["location_id"])
+        return "chain:"+c["store"]
     for item in items:
-        choices=[]
+        choices=[choice_for(item,r) for r in index.get((item["product_key"],item["unit"]),[]) if r.get("store") in STORES]
+        # At most one selected price per branch for a given ingredient; current
+        # manual/OFF offers remain chain-level alternatives, not branch prices.
+        by_place={}
+        for c in sorted(choices,key=rank):
+            by_place.setdefault(place(c),c)
+        choices=list(by_place.values())
+        for key,c in by_place.items():
+            b=branches.setdefault(key,{"id":key,"store":c["store"],"label":c.get("location") or c.get("retailer") or c["store"],
+                "total_cents":0,"items":set(),"unknown_stock":False,"specific":not key.startswith("chain:")})
+            b["total_cents"]+=c["cents"]
+            b["items"].add(item["id"])
+            b["unknown_stock"]|=c.get("stockState")=="unknown"
         for store in STORES:
-            offer=index.get((store,item["product_key"],item["unit"]))
-            if offer is None:
+            option=min((c for c in choices if c["store"]==store),key=rank,default=None)
+            if option is None:
                 missing[store].append(item["product"])
                 continue
-            packages=int((Decimal(str(item["amount"]))/Decimal(str(offer["amount"]))).to_integral_value(rounding=ROUND_CEILING))
-            cents=packages*offer["price_cents"]
-            totals[store]+=cents
-            if offer.get("stockState")=="unknown":
-                unknown[store]=True
-            if offer.get("location_id"):
-                locations[store].add(offer["location_id"])
-            choice={**offer_dict(offer),"product":item["product"],"packages":packages,"total":cents/100,"cents":cents}
-            choices.append(choice)
-        best=min(choices,key=lambda c:(c["cents"],STORES.index(c["store"])),default=None)
+            totals[store]+=option["cents"]
+            locations[store].add(place(option))
+            unknown[store]|=option.get("stockState")=="unknown"
+        best=min(choices,key=rank,default=None)
         if best:
-            split[best["store"]].append(best)
+            split[place(best)].append(best)
             split_cents+=best["cents"]
+            confirmed_count+=best.get("stockState")!="unknown"
         else:
             unmatched.append(item["product"])
-        details.append({"product":item["product"],"amount":item["amount"],"unit":item["unit"],"options":choices,"best":best})
+        details.append({"item_id":item["id"],"product":item["product"],"amount":item["amount"],"unit":item["unit"],"options":sorted(choices,key=rank),"best":best})
     stores=[{"store":s,"total":totals[s]/100,"complete":bool(items) and not missing[s],"missing":missing[s],"multiple_locations":len(locations[s])>1,"unknown_stock":unknown[s]} for s in STORES]
-    best=min((s for s in STORES if items and not missing[s] and len(locations[s])<=1 and not unknown[s]),key=lambda s:totals[s],default=None)
-    return {"stores":stores,"best_store":next((s for s in stores if s["store"]==best),None),
-        "split_total":split_cents/100,"split":dict(split),"unmatched":unmatched,
-        "savings":(totals[best]-split_cents)/100 if best and not unmatched and all(i.get("stockState")!="unknown" for group in split.values() for i in group) else None,
-        "details":details,"item_count":len(items),"demo":demo,"max_age_days":MAX_PRICE_AGE}
+    branch_rows=[]
+    for b in branches.values():
+        missing_names=[i["product"] for i in items if i["id"] not in b["items"]]
+        branch_rows.append({k:v for k,v in b.items() if k not in ("total_cents","items")}|
+            {"total":b["total_cents"]/100,"missing":missing_names,"complete":bool(items) and not missing_names,"priced_count":len(b["items"])})
+    branch_rows.sort(key=lambda b:(not b["complete"],-b["priced_count"],b["total"],b["label"]))
+    # Manual chain prices and demo baskets are indicative, not a confirmed physical branch.
+    best=min((b for b in branch_rows if b["complete"] and not b["unknown_stock"] and (b["specific"] or demo)),key=lambda b:b["total"],default=None)
+    if best:
+        best_store={"store":best["store"],"label":best["label"],"total":best["total"],"complete":True}
+    else:
+        best_store=None
+    savings=None
+    if best and not unmatched and confirmed_count==len(items):
+        # Exclude non-branch manual estimates from claim of real savings.
+        if demo or all(c.get("location_id") is not None for group in split.values() for c in group):
+            savings=round(best["total"]-split_cents/100,2)
+    return {"stores":stores,"branches":branch_rows,"best_store":best_store,
+        "split_total":split_cents/100,"split":dict(split),"unmatched":unmatched,"savings":savings,
+        "details":details,"item_count":len(items),"priced_count":len(items)-len(unmatched),
+        "confirmed_count":confirmed_count,"demo":demo,"max_age_days":MAX_PRICE_AGE}
 
 # Open Food Facts Open Prices: user-triggered, publicly available observations.
 # Source: https://prices.openfoodfacts.org/ — ODbL.
@@ -651,6 +694,18 @@ def az_status():
             "daily_limit":50,"monthly_limit":250,"session_minutes":AZ_TTL//60}
 
 
+@app.get("/api/azlabs/quota")
+def az_quota(response:Response,x_price_access:str=Header(default=""),x_price_session:str=Header(default="")):
+    az_require(x_price_access,x_price_session)
+    response.headers["Cache-Control"]="no-store"
+    with AZ_LOCK:
+        now=time.time()
+        daily=sum(t>=now-86400 for t in AZ_ATTEMPTS)
+        monthly=sum(t>=now-31*86400 for t in AZ_ATTEMPTS)
+    return {"local_daily_remaining":max(0,50-daily),"local_monthly_remaining":max(0,250-monthly),
+            "note":"Paikallinen arvio. AZ Labsin oma kiintiö on määräävä."}
+
+
 @app.get("/api/azlabs/stores")
 def az_stores(response:Response,x_price_access:str=Header(default=""),x_price_session:str=Header(default="")):
     az_require(x_price_access,x_price_session)
@@ -694,7 +749,10 @@ def az_search(search:AZSearch,response:Response,x_price_access:str=Header(defaul
     seen=set()
     with AZ_LOCK:
         state=az_session(x_price_session)
-        state["results"]={}
+        # Replace only this ingredient's candidates; other batch rows stay selectable.
+        for cid,(_,binding) in list(state["results"].items()):
+            if binding[:2]==(week,item["id"]):
+                del state["results"][cid]
         for raw,match in raw_rows:
             r=az_offer(raw,match,payload)
             if not r or r["unit"]!=item["unit"]:
@@ -705,10 +763,13 @@ def az_search(search:AZSearch,response:Response,x_price_access:str=Header(defaul
             seen.add(key)
             cid=secrets.token_hex(16)
             r.update(product=item["product"],product_key=item["product_key"],candidate=cid)
+            if len(state["results"])>=1000:
+                state["results"].pop(next(iter(state["results"])))
             state["results"][cid]=(time.monotonic(),(week,item["id"],r))
             rows.append(offer_dict(r))
             if len(rows)>=40:
                 break
+    rows.sort(key=lambda r:(Decimal(str(item["amount"]))/Decimal(str(r["amount"]))).to_integral_value(rounding=ROUND_CEILING)*Decimal(str(r["price"])))
     return {"items":rows,"stores":payload.get("stores",[]),"failed_stores":list((payload.get("errors") or {}).keys()),
             "session_minutes":AZ_TTL//60}
 
@@ -730,7 +791,7 @@ def az_select(selection:AZSelect,response:Response,x_price_access:str=Header(def
             raise HTTPException(422,"Tuotteen tiedot muuttuivat tai hinta vanheni.")
         if len(state["selected"])>=200:
             state["selected"].pop(next(iter(state["selected"])))
-        state["selected"][(r["store"],r["product_key"],r["unit"])]=(stamp,dict(r))
+        state["selected"][(r["location_id"],r["product_key"],r["unit"])]=(stamp,dict(r))
     return {"ok":True}
 
 
